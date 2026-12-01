@@ -1230,6 +1230,12 @@ class Envs:
     # Per-rank persistent manager allocations, in MiB; 0 leaves the cap unset.
     SGLANG_NPU_SPARSE_KV_HBM_BUDGET_MB = EnvInt(0)
     SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA = EnvBool(False)
+    # Align the decode offload flow with vLLM: host-side DU miss slots,
+    # asynchronous host-DRAM -> device staging gather, fused packed-C8 CopySFA.
+    SGLANG_NPU_LOCAL_HOST_KV_OFFLOAD = EnvBool(False)
+    # Optional per-device remote Pool JSON path. Unset keeps local C8 offload.
+    # Endpoints/EIDs are deployment metadata, not credentials. Eager MTP3 only.
+    SGLANG_NPU_REMOTE_POOL_CONFIG = EnvStr(None)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)

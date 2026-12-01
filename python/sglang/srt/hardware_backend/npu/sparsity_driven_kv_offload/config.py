@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
-
 from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
@@ -44,6 +44,21 @@ def use_fused_sparse_kv_offload() -> bool:
     return envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
 
 
+def use_remote_c8_pool() -> bool:
+    return bool(envs.SGLANG_NPU_REMOTE_POOL_CONFIG.get())
+
+
+def use_local_host_kv_offload() -> bool:
+    """Decode-path vLLM alignment: host DU + async H2D staging + fused CopySFA."""
+    if not envs.SGLANG_NPU_LOCAL_HOST_KV_OFFLOAD.get():
+        return False
+    if not use_fused_sparse_kv_offload():
+        raise ValueError("Local host KV offload requires fused LIM+CopySFA")
+    if use_remote_c8_pool():
+        raise ValueError("Local host KV offload is incompatible with remote Pool")
+    return True
+
+
 def is_sparsity_driven_kv_offload_enabled(
     *,
     model_config: ModelConfig,
@@ -54,6 +69,24 @@ def is_sparsity_driven_kv_offload_enabled(
     # pool even though the process inherits the target's environment flags.
     if use_fused_sparse_kv_offload() and is_draft_worker:
         return False
+    if use_remote_c8_pool():
+        if not (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and use_fused_sparse_kv_offload()
+        ):
+            raise ValueError("Remote Pool requires sparse KV offload and fused offload")
+        spec = get_spec()
+        if (
+            (spec.speculative_algorithm or "").upper() not in ("NEXTN", "EAGLE")
+            or spec.speculative_num_steps != 3
+            or spec.speculative_num_draft_tokens != 4
+            or spec.speculative_eagle_topk != 1
+        ):
+            raise ValueError(
+                "Remote Pool requires MTP3: steps=3, draft-tokens=4, topk=1"
+            )
+        if not get_exec().graph.disable_cuda_graph:
+            raise ValueError("Remote Pool currently requires --disable-cuda-graph")
     if not envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
         return False
 
@@ -145,9 +178,9 @@ def get_sparsity_driven_kv_offload_cell_size(
     element_size: int,
     start_layer: int = 0,
     is_draft_worker: bool = False,
-    indexer_layer_ids: Optional[Sequence[int]] = None,
+    indexer_layer_ids: Sequence[int] | None = None,
     kv_cache_dtype: torch.dtype = torch.bfloat16,
-) -> Optional[int]:
+) -> int | None:
     if not is_sparsity_driven_kv_offload_enabled(
         model_config=model_config,
         use_mla_backend=use_mla_backend,
@@ -208,8 +241,8 @@ def get_sparse_kv_budget(
     num_layers: int,
     top_k: int,
     kv_bytes_per_token: int,
-    graph_batch_capacity: Optional[int] = None,
-    resident_rows: Optional[int] = None,
+    graph_batch_capacity: int | None = None,
+    resident_rows: int | None = None,
     kv_dtype: torch.dtype = torch.bfloat16,
 ) -> BudgetPlan:
     resident_rows = request_rows if resident_rows is None else resident_rows
@@ -222,6 +255,15 @@ def get_sparse_kv_budget(
         if not is_npu_arch35():
             raise ValueError("Packed C8 fused KV offload requires Ascend950.")
         copy_sfa_query_heads = max(8, 1 << (query_heads - 1).bit_length())
+    if use_remote_c8_pool():
+        if kv_dtype != torch.float8_e4m3fn or query_heads not in (32, 64):
+            raise ValueError(
+                "Remote Pool requires packed C8 and 32/64 local query heads"
+            )
+        if not 2 <= resident_rows <= 33:
+            raise ValueError(
+                "Remote Pool supports 1..32 live resident rows plus padding"
+            )
     disagg = get_disagg()
     prefill_rows = request_rows - 1
     if disagg.disaggregation_mode == "decode":

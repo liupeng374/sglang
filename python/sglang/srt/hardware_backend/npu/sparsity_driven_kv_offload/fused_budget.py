@@ -9,7 +9,7 @@ from math import prod
 from typing import TYPE_CHECKING
 
 import torch
-
+from sglang.srt.environ import envs
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -132,6 +132,22 @@ class BudgetPlan:
             )
         else:
             self.prefetch_spec = BufferSpec((0,), torch.int8)
+        if packed_c8 and envs.SGLANG_NPU_REMOTE_POOL_CONFIG.get():
+            if cache_tokens not in (8192, 10240, 12288):
+                raise ValueError(
+                    "Remote MTP3 requires resident budget 8192/10240/12288"
+                )
+            # Include the two parity tail pages and one mirror per Full group.
+            shared_count = sum(self.shared_index_layers)
+            group_count = num_layers - shared_count
+            self.manager_buffers["remote_resident"] = BufferSpec(
+                (shared_count, resident_rows, cache_tokens + 256, 1, C8_ROW_BYTES),
+                torch.int8,
+            )
+            self.manager_buffers["remote_mirror"] = BufferSpec(
+                (group_count, resident_rows - 1, ceil_div(context_len, 16) * 16),
+                torch.int32,
+            )
         if resident_rows < request_rows:
             self.manager_buffers["request_to_resident"] = BufferSpec(
                 (request_rows,), metadata_dtype
@@ -187,6 +203,65 @@ class BudgetPlan:
                 "miss_counts",
             ):
                 del self.adapter_buffers[name]
+        local_host_offload = (
+            packed_c8
+            and envs.SGLANG_NPU_LOCAL_HOST_KV_OFFLOAD.get()
+            and not envs.SGLANG_NPU_REMOTE_POOL_CONFIG.get()
+        )
+        if local_host_offload:
+            if max_query_width != 4:
+                raise ValueError(
+                    "Local host KV offload requires four MTP queries per request."
+                )
+            # Resident set: one packed page-aligned window per shared layer,
+            # indexed by request row. The 256-row tail ring mirrors vLLM.
+            shared_layers = sum(self.shared_index_layers)
+            window = cache_tokens + 256
+            pages = window // page_size
+            union_cap = min(cache_tokens, top_k * max_query_width)
+            self.manager_buffers.update(
+                local_resident=BufferSpec(
+                    (shared_layers, resident_rows, window, 1, C8_ROW_BYTES),
+                    torch.int8,
+                ),
+                local_prepared=BufferSpec(
+                    (batch_capacity * max_query_width, 1, top_k + 256),
+                    metadata_dtype,
+                ),
+                local_resolved=BufferSpec(
+                    (batch_capacity * max_query_width, 1, top_k + 256),
+                    metadata_dtype,
+                ),
+                local_offsets=BufferSpec((batch_capacity + 1,), metadata_dtype),
+                local_records=BufferSpec(
+                    (batch_capacity * union_cap, 3), metadata_dtype
+                ),
+                local_query_offsets=BufferSpec(
+                    (batch_capacity, max_query_width + 1), metadata_dtype
+                ),
+                local_routes=BufferSpec(
+                    (batch_capacity * max_query_width * top_k,), metadata_dtype
+                ),
+                local_miss_tokens=BufferSpec(
+                    (batch_capacity * union_cap,), metadata_dtype
+                ),
+                local_miss_rows=BufferSpec(
+                    (batch_capacity * union_cap,), metadata_dtype
+                ),
+                local_current_mask=BufferSpec(
+                    (batch_capacity * union_cap,), torch.bool
+                ),
+                local_current_rows=BufferSpec(
+                    (batch_capacity * union_cap,), metadata_dtype
+                ),
+                local_table=BufferSpec((batch_capacity, pages), metadata_dtype),
+                local_lengths=BufferSpec((batch_capacity,), metadata_dtype),
+                local_actual_q=BufferSpec((batch_capacity,), metadata_dtype),
+                local_completion=BufferSpec((64,), torch.uint8),
+                local_staging=BufferSpec(
+                    (batch_capacity * union_cap, C8_ROW_BYTES), torch.uint8
+                ),
+            )
         self.device_kv_bytes = sum(
             spec.nbytes
             for name, spec in self.manager_buffers.items()
@@ -204,6 +279,12 @@ class BudgetPlan:
                 kv_dtype,
             ).nbytes
         )
+        if packed_c8 and envs.SGLANG_NPU_REMOTE_POOL_CONFIG.get():
+            # The external extension owns eight registered reply regions
+            # (16 requests * 4 queries * 2048 * 656 payload bytes each),
+            # plus commands/metadata. Charge a conservative 1 GiB before
+            # native token-pool sizing; connect allocates these lazily.
+            self.output_scratch_bytes += 1024**3
         self.prefetch_bytes = self.prefetch_spec.nbytes
         self.copy_sfa_bytes = sum(
             s.nbytes
@@ -335,24 +416,24 @@ def resolve_sparse_kv_budget(
             "Native LIM cache capacity must cover query width * TopK, be <= 32640 and aligned to 128."
         )
     resident_rows = request_rows if resident_rows is None else resident_rows
-    plan_options = dict(
-        request_rows=request_rows,
-        resident_rows=resident_rows,
-        context_len=ceil_div(context_len, page_size) * page_size,
-        num_layers=num_layers,
-        top_k=top_k,
-        kv_dtype=kv_dtype,
-        copy_sfa_query_heads=copy_sfa_query_heads,
-        max_query_width=max_query_width,
-        batch_capacity=max(resident_rows, graph_batch_capacity),
-        cache_tokens=capacity,
-        page_size=page_size,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-        index_head_dim=index_head_dim,
-        packed_c8=packed_c8,
-        shared_index_layers=shared_index_layers,
-    )
+    plan_options = {
+        "request_rows": request_rows,
+        "resident_rows": resident_rows,
+        "context_len": ceil_div(context_len, page_size) * page_size,
+        "num_layers": num_layers,
+        "top_k": top_k,
+        "kv_dtype": kv_dtype,
+        "copy_sfa_query_heads": copy_sfa_query_heads,
+        "max_query_width": max_query_width,
+        "batch_capacity": max(resident_rows, graph_batch_capacity),
+        "cache_tokens": capacity,
+        "page_size": page_size,
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "index_head_dim": index_head_dim,
+        "packed_c8": packed_c8,
+        "shared_index_layers": shared_index_layers,
+    }
     base = BudgetPlan(**plan_options)
     workspace_bytes = sum(
         BufferSpec((prefill_workspace_tokens, 1, width), kv_dtype).nbytes
