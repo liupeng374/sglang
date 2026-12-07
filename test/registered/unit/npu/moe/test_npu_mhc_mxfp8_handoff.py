@@ -49,6 +49,7 @@ class _HandoffOn(CustomTestCase):
     """Clears the cached vendor probe and forces the handoff on for one case."""
 
     def setUp(self):
+        self.addCleanup(mxfp8_handoff.clear)
         self.addCleanup(mxfp8_handoff.has_mega_mhc_fp8_output.cache_clear)
         mxfp8_handoff.has_mega_mhc_fp8_output.cache_clear()
         patcher = patch.object(
@@ -155,11 +156,19 @@ class TestHandoffDestination(_HandoffOn):
         # v41f_qkv_lora wants the activation SF MN-major.
         self.assertEqual(handoff.sf.stride(), (1, _ROWS))
 
+    def test_attention_destination_rounds_the_scale_stride_up_to_four(self):
+        # mega_mhc wants a row stride that is a multiple of four; the fused QKV
+        # kernel only wants it at least the token count, so a short batch fits.
+        handoff = mxfp8_handoff.attention_destination(5, _HIDDEN, torch.device("cpu"))
+
+        self.assertIsNotNone(handoff)
+        self.assertEqual(handoff.sf.shape, (5, _HIDDEN // 64))
+        self.assertEqual(handoff.sf.stride(), (1, 8))
+
     def test_attention_destination_rejects_shapes_the_kernel_cannot_take(self):
         device = torch.device("cpu")
         cases = {
-            # The vendor strides require a row stride that is a multiple of four.
-            "row_stride": (_ROWS - 1, _HIDDEN),
+            "empty": (0, _HIDDEN),
             "oversize": (mxfp8_handoff.MAX_HANDOFF_ROWS + 4, _HIDDEN),
             "hidden": (_ROWS, _HIDDEN + 64),
         }
@@ -171,6 +180,9 @@ class TestHandoffDestination(_HandoffOn):
 
 
 class TestHandoffStash(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(mxfp8_handoff.clear)
+
     def test_take_only_matches_the_rows_and_flavour_that_were_staged(self):
         rows = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
         sym_buffer = _symmetric_buffer()
@@ -180,7 +192,11 @@ class TestHandoffStash(CustomTestCase):
         mxfp8_handoff.stage(rows, routed)
 
         # A consumer that owns these rows and this buffer may skip its quantize.
-        self.assertIs(mxfp8_handoff.take(rows, buffer=sym_buffer, routed=True), routed)
+        claim = mxfp8_handoff.take(rows, buffer=sym_buffer, routed=True)
+        self.assertIsNotNone(claim)
+        self.assertIs(claim.buffer, sym_buffer)
+        self.assertEqual(claim.rows, routed.rows)
+        self.assertEqual(claim.x_fp8.data_ptr(), routed.x_fp8.data_ptr())
         # A different buffer, a different flavour, or a re-viewed tensor may not:
         # each would read bytes this producer never wrote.
         self.assertIsNone(
@@ -200,8 +216,49 @@ class TestHandoffStash(CustomTestCase):
                 True,
             ),
         )
-        # e.g. a CP gather or DP alignment changed the row set after the producer.
-        self.assertIsNone(mxfp8_handoff.take(rows[: _ROWS // 2]))
+        # A CP gather or DP alignment that grows or rewrites the row set misses.
+        self.assertIsNone(
+            mxfp8_handoff.take(torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16))
+        )
+
+    def test_take_claims_a_leading_slice_of_the_staged_rows(self):
+        # _forward_real_rows re-enters attention with x[:real_num_tokens]; the
+        # kernel already quantized those leading rows of the padded batch.
+        rows = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
+        mxfp8_handoff.stage(
+            rows,
+            mxfp8_handoff.Mxfp8Handoff(
+                _ROWS,
+                torch.zeros(_ROWS, _HIDDEN, dtype=torch.float8_e4m3fn),
+                torch.empty_strided(
+                    (_ROWS, _HIDDEN // 64), (1, _ROWS), dtype=torch.int16
+                ),
+                False,
+            ),
+        )
+
+        claim = mxfp8_handoff.take(rows[:5])
+
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim.rows, 5)
+        self.assertEqual(claim.x_fp8.shape, (5, _HIDDEN))
+        # The scale stride stays the padded one, which both kernels accept.
+        self.assertEqual(claim.sf.stride(), (1, _ROWS))
+
+    def test_take_rejects_a_slice_that_is_not_a_prefix(self):
+        # An interior slice would read scale words the producer never wrote for
+        # those rows, so only the leading slice is claimable.
+        rows = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
+        mxfp8_handoff.stage(
+            rows,
+            mxfp8_handoff.Mxfp8Handoff(
+                _ROWS,
+                torch.zeros(_ROWS, _HIDDEN, dtype=torch.float8_e4m3fn),
+                torch.zeros(_ROWS, _HIDDEN // 64, dtype=torch.int16),
+                True,
+            ),
+        )
+        self.assertIsNone(mxfp8_handoff.take(rows[2:]))
 
 
 class TestVendorProbe(CustomTestCase):

@@ -20,9 +20,13 @@ Two destinations exist and differ only in the scale layout:
     what ``deep_gemm.experimental.v41f_qkv_lora`` takes for its activation SF.
 
 The producer tags the rows tensor it filled; each consumer verifies the tag and
-the exact view it is about to read. A missed tag, a re-viewed activation, a
-different buffer or a changed row count all fall back to the ordinary dynamic
-quantization, so the handoff can only ever skip work it actually did.
+the view it is about to read. A leading slice of the staged rows still counts --
+``_forward_real_rows`` re-enters attention with ``x[:real_num_tokens]`` of a
+padded batch, whose leading rows the kernel already quantized, and both
+consumers index the scale factors through ``stride(1)``, so the shorter view
+stays legal. Anything else -- a different buffer, an interior slice, another
+tensor, a grow row set -- falls back to the ordinary dynamic quantization, so
+the handoff can only ever skip work it actually did.
 """
 
 from __future__ import annotations
@@ -68,6 +72,9 @@ class Mxfp8Handoff(NamedTuple):
     routed: bool
     # The ``SymmBuffer`` these views belong to; None for a scratch pair.
     buffer: Any = None
+    # The rows tensor the kernel filled, kept alive so a prefix of it stays
+    # recognisable (``_forward_real_rows`` re-enters attention with one).
+    src: Optional[torch.Tensor] = None
 
     def covers(self, rows: int, hidden: int) -> bool:
         return (
@@ -77,6 +84,15 @@ class Mxfp8Handoff(NamedTuple):
             and self.x_fp8.dtype == torch.float8_e4m3fn
             and self.sf.dtype == torch.int16
         )
+
+    def prefix(self, rows: int) -> Mxfp8Handoff:
+        """The first ``rows`` of the same staging.
+
+        Both consumers read the scale factors through their ``stride(1)``, and
+        that stride stays the padded one, so a shorter view is still a legal
+        MN-major layout for them (``stride(1) >= rows``).
+        """
+        return self._replace(rows=rows, x_fp8=self.x_fp8[:rows], sf=self.sf[:rows])
 
 
 @lru_cache(maxsize=1)
@@ -114,9 +130,45 @@ def fallback_scale_alg() -> Optional[int]:
     return SCALE_ALG_CEIL if handoff_enabled() else None
 
 
+# The last staging, so a leading slice of it is still recognisable. A slice is a
+# different Python object and carries no attribute, which is exactly the case
+# ``_forward_real_rows`` creates. Keeping the rows referenced is what makes the
+# match sound: a live tensor's storage cannot be handed out again, so another
+# tensor cannot report the same ``data_ptr``.
+_staged: Optional[Mxfp8Handoff] = None
+
+
 def stage(rows: torch.Tensor, handoff: Mxfp8Handoff) -> None:
     """Publish ``handoff`` for the consumer of these exact activation rows."""
-    setattr(rows, MXFP8_HANDOFF_TAG, handoff)
+    global _staged
+    _staged = handoff._replace(src=rows)
+    setattr(rows, MXFP8_HANDOFF_TAG, _staged)
+
+
+def clear() -> None:
+    """Drop the last staging; tests and teardown use it."""
+    global _staged
+    _staged = None
+
+
+def _prefix_hit(handoff: Mxfp8Handoff, rows: torch.Tensor) -> Optional[Mxfp8Handoff]:
+    """``rows`` is a leading slice of the rows the producer filled.
+
+    ``_forward_real_rows`` re-enters attention with ``x[:real_num_tokens]``, a new
+    tensor over the same storage. The kernel already quantized those leading rows
+    of the padded batch, so they can be claimed as they are. Requiring the same
+    ``data_ptr`` (a prefix, not an interior slice), stride and trailing extent
+    keeps a different tensor from matching.
+    """
+    src = handoff.src
+    if src is None or rows.data_ptr() != src.data_ptr():
+        return None
+    if rows.dtype != src.dtype or rows.stride() != src.stride():
+        return None
+    count = rows.shape[0]
+    if count <= 0 or count > handoff.rows or rows.shape[1:] != src.shape[1:]:
+        return None
+    return handoff.prefix(count)
 
 
 def take(
@@ -125,17 +177,23 @@ def take(
     buffer: Any = None,
     routed: Optional[bool] = None,
 ) -> Optional[Mxfp8Handoff]:
-    """The handoff staged for these rows, if it is the one a caller can use."""
+    """The handoff staged for these rows, or a leading slice of one."""
     handoff = getattr(rows, MXFP8_HANDOFF_TAG, None)
-    if not isinstance(handoff, Mxfp8Handoff):
+    if isinstance(handoff, Mxfp8Handoff) and handoff.covers(
+        rows.shape[0], rows.shape[-1]
+    ):
+        claim = handoff
+    else:
+        # Not the tagged object itself: only the storage it starts at can claim
+        # the staging, so a short batch still matches its leading rows.
+        claim = _prefix_hit(_staged, rows) if _staged is not None else None
+        if claim is None:
+            return None
+    if routed is not None and claim.routed != routed:
         return None
-    if not handoff.covers(rows.shape[0], rows.shape[-1]):
+    if buffer is not None and claim.buffer is not buffer:
         return None
-    if routed is not None and handoff.routed != routed:
-        return None
-    if buffer is not None and handoff.buffer is not buffer:
-        return None
-    return handoff
+    return claim
 
 
 def _symm_buffer_of(moe) -> Any:
@@ -172,10 +230,6 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     the first forward of the process -- and every layer before its own first
     call in that forward -- gets None and quantizes as before. Both capture
     warmups and the captured graph itself already see it.
-
-    Tiled prefill staging is a miss by construction: it hands ``_stage_tile`` a
-    row slice per tile, so the tag lives on a tensor no consumer asks about and
-    only the first ``capacity`` rows could ever fit this registration anyway.
     """
     if not handoff_enabled():
         return None
@@ -208,13 +262,15 @@ def attention_destination(rows: int, hidden: int, device) -> Optional[Mxfp8Hando
     """A per-forward MXFP8 pair for the fused QKV kernel's activation input."""
     if not handoff_enabled():
         return None
-    if rows <= 0 or rows > MAX_HANDOFF_ROWS or rows % 4 or hidden % HIDDEN_MULTIPLE:
+    if rows <= 0 or rows > MAX_HANDOFF_ROWS or hidden % HIDDEN_MULTIPLE:
         return None
     x_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
-    # Column-major: the kernel wants the SF MN-major, and the row stride must be
-    # at least the token count and a multiple of four.
+    # Column-major, and that row stride is the MN-major leading dimension both
+    # kernels read: mega_mhc wants it a multiple of four, the fused QKV kernel
+    # only wants it at least the token count. Round up so a short batch fits.
+    stride = (rows + 3) // 4 * 4
     sf = torch.empty_strided(
-        (rows, hidden // 64), (1, rows), dtype=torch.int16, device=device
+        (rows, hidden // 64), (1, stride), dtype=torch.int16, device=device
     )
     return Mxfp8Handoff(rows, x_fp8, sf, False)
 
